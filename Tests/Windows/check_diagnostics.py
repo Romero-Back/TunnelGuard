@@ -109,6 +109,17 @@ class DiagnosticsTest(unittest.TestCase):
             firewall.process_active(wintypes.HANDLE(1))
         self.assertEqual((failure.exception.event, failure.exception.code), (Event.PROCESS_EXIT_FAILED, 17))
 
+    def test_revoke_failure_exits_to_remove_the_dynamic_session(self):
+        app = Mock()
+        permit = wintypes.HANDLE(2)
+        app.firewall.close.side_effect = [6, 6]
+        with patch("tunnelguard_windows.os._exit", side_effect=SystemExit(1)) as exit_process:
+            with self.assertRaises(SystemExit):
+                App.revoke_permit(app, permit)
+        exit_process.assert_called_once_with(1)
+        event, error = app.journal.record.call_args.args
+        self.assertEqual((event, error.code), (Event.WFP_REVOKE_FAILED, 6))
+
 
 if __name__ == "__main__":
     unittest.main()

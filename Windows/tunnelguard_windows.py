@@ -436,6 +436,18 @@ class App(tk.Tk):
         profile = self.settings.parent / "PreviewProfile"
         self.begin(Event.SESSION_START, self.session, (executable, index, expected, profile))
 
+    def revoke_permit(self, permit):
+        code = self.firewall.close(permit)
+        if code:
+            error = Failure(Event.WFP_REVOKE_FAILED, code)
+            if self.firewall.close(permit):
+                # Keep the socket bound until process exit removes the dynamic WFP session.
+                try:
+                    self.journal.record(error.event, error)
+                finally:
+                    os._exit(1)
+            raise error
+
     def session(self, executable, index, expected, profile):
         process = wintypes.HANDLE()
         permit = wintypes.HANDLE()
@@ -467,11 +479,8 @@ class App(tk.Tk):
                 finally:
                     vpn.stopped.set()
                     if permit:
-                        self.firewall.require_ok(self.firewall.close(permit), Event.WFP_REVOKE_FAILED)
-                        permit = wintypes.HANDLE()
+                        self.revoke_permit(permit)
         finally:
-            if permit:
-                self.firewall.close(permit)
             if process:
                 self.firewall.kernel.CloseHandle(process)
         self.events.put(("closed", None))
@@ -530,6 +539,12 @@ def smoke_test(dll=RESOURCES / "tunnelguard_wfp.dll"):
     firewall = Firewall(dll)
     firewall.route_index(ipaddress.IPv4Address("127.0.0.1"))
     firewall.ensure_closed(Path("tunnelguard-ci-missing-probe.exe"))
+    try:
+        firewall.ensure_closed(Path(sys.executable))
+    except Failure as error:
+        assert error.event == Event.PROCESS_RUNNING
+    else:
+        raise AssertionError("Process enumeration did not find the running executable")
     with tempfile.TemporaryDirectory(prefix="TunnelGuard CI ") as folder:
         root = Path(folder)
         journal = Journal(root / "Logs", WINDOWS_VERSION)
