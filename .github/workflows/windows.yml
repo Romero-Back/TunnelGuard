@@ -34,27 +34,37 @@ jobs:
           cmake --build winbuild --config Release
       - name: Check fail-closed VPN routes
         run: python -B Tests/Windows/check_proxy_policy.py
+      - name: Check safe export and diagnostic codes
+        run: python -B Tests/Windows/check_diagnostics.py
       - name: Verify Windows packet filtering and rollback
         run: python -B Tests/Windows/check_wfp.py winbuild/Release/tunnelguard_wfp.dll winbuild/Release/tunnelguard_probe.exe
+      - name: Exercise the Windows UI with temporary settings
+        run: python -B -c "import sys; from pathlib import Path; sys.path.insert(0, 'Windows'); from tunnelguard_windows import smoke_test; smoke_test(Path('winbuild/Release/tunnelguard_wfp.dll').resolve())"
       - name: Package x64 application
         run: |
+          $version = (Get-Content Windows/version.txt -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Windows release version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "windows-v$version") { throw 'Windows version does not match tag' }
+          "TUNNELGUARD_WINDOWS_VERSION=$version" >> $env:GITHUB_ENV
           python -m pip install 'pyinstaller==6.22.3'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item Scripts/tunnelguard-run.py "$env:RUNNER_TEMP/tunnelguard_runner.py"
           $dll = (Resolve-Path winbuild/Release/tunnelguard_wfp.dll).Path
-          python -m PyInstaller --noconfirm --onedir --windowed --uac-admin --name TunnelGuard --paths "$env:RUNNER_TEMP" --add-binary "$dll;." Windows/tunnelguard_windows.py
+          python -m PyInstaller --noconfirm --onedir --windowed --uac-admin --name TunnelGuard --paths "$env:RUNNER_TEMP" --icon Windows/TunnelGuard.ico --add-binary "$dll;." --add-data "Windows/version.txt;." --add-data "Windows/TunnelGuard.ico;." Windows/tunnelguard_windows.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item Windows/README.md dist/TunnelGuard/README.md
           Compress-Archive -Path dist/TunnelGuard -DestinationPath TunnelGuard-Windows-x64.zip
+          $portable = Join-Path $env:RUNNER_TEMP 'TunnelGuard portable check'
+          Expand-Archive -Path TunnelGuard-Windows-x64.zip -DestinationPath $portable
+          $process = Start-Process -FilePath "$portable/TunnelGuard/TunnelGuard.exe" -ArgumentList '--self-test' -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          if (!$process.WaitForExit(60000)) { $process.Kill(); throw 'Portable application timed out' }
+          if ($process.ExitCode -ne 0) { throw "Portable application self-test exited with $($process.ExitCode)" }
           $hash = (Get-FileHash TunnelGuard-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
           Set-Content TunnelGuard-Windows-x64.zip.sha256 "$hash  TunnelGuard-Windows-x64.zip" -Encoding ascii
       - name: Build and verify Windows installer
         run: |
           $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (!$compiler) { $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe' }
-          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^windows-v', '' } else { '0.1.1' }
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Windows release version' }
-          $env:TUNNELGUARD_WINDOWS_VERSION = $version
           & $compiler Windows/TunnelGuard.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -64,12 +74,15 @@ jobs:
           $silentOptions = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           $result = Start-Process -FilePath (Resolve-Path $setup) -ArgumentList $silentOptions -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Setup exited with $($result.ExitCode)" }
-          foreach ($file in 'TunnelGuard.exe', '_internal\tunnelguard_wfp.dll') {
+          foreach ($file in 'TunnelGuard.exe', '_internal\tunnelguard_wfp.dll', '_internal\TunnelGuard.ico', '_internal\version.txt') {
             if ((Get-FileHash "$installed\$file").Hash -ne (Get-FileHash "dist\TunnelGuard\$file").Hash) {
               throw "Installed file differs from the packaged build: $file"
             }
           }
           if (!(Test-Path $shortcut)) { throw 'Start menu shortcut is missing' }
+          $process = Start-Process -FilePath "$installed\TunnelGuard.exe" -ArgumentList '--self-test' -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          if (!$process.WaitForExit(60000)) { $process.Kill(); throw 'Installed application timed out' }
+          if ($process.ExitCode -ne 0) { throw "Installed application self-test exited with $($process.ExitCode)" }
           $result = Start-Process -FilePath "$installed\unins000.exe" -ArgumentList $silentOptions -Wait -PassThru
           if ($result.ExitCode -ne 0 -or (Test-Path "$installed\TunnelGuard.exe") -or (Test-Path $shortcut)) {
             throw 'Uninstall did not remove TunnelGuard and its shortcut'

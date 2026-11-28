@@ -6,9 +6,10 @@
 #include <initguid.h>
 #include <fwpmu.h>
 #include <iphlpapi.h>
+#include <tlhelp32.h>
 #include <userenv.h>
 #include <cstring>
-#include <memory>
+#include <filesystem>
 #include <vector>
 
 namespace {
@@ -212,6 +213,24 @@ extern "C" __declspec(dllexport) DWORD tg_interface_name(ULONG index, wchar_t* a
     return result ? result : ConvertInterfaceLuidToAlias(&luid, alias, size);
 }
 
+extern "C" __declspec(dllexport) DWORD tg_app_running(const wchar_t* name, BOOL* running) {
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return GetLastError();
+    Handle processes{snapshot};
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!Process32FirstW(processes.value, &entry)) return GetLastError();
+    do {
+        if (CompareStringOrdinal(entry.szExeFile, -1, name, -1, TRUE) == CSTR_EQUAL) {
+            *running = TRUE;
+            return ERROR_SUCCESS;
+        }
+    } while (Process32NextW(processes.value, &entry));
+    const DWORD result = GetLastError();
+    *running = FALSE;
+    return result == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : result;
+}
+
 extern "C" __declspec(dllexport) DWORD tg_launch(const wchar_t* executable, wchar_t* command, HANDLE* session) {
     DWORD pid = 0;
     if (!GetWindowThreadProcessId(GetShellWindow(), &pid)) return ERROR_NOT_FOUND;
@@ -236,9 +255,10 @@ extern "C" __declspec(dllexport) DWORD tg_launch(const wchar_t* executable, wcha
     startup.cb = sizeof(startup);
     startup.lpDesktop = const_cast<wchar_t*>(L"winsta0\\default");
     PROCESS_INFORMATION process{};
+    const auto directory = std::filesystem::path(executable).parent_path();
     const BOOL started = CreateProcessWithTokenW(primary.value, 0, executable, command,
                                                   CREATE_UNICODE_ENVIRONMENT, environment,
-                                                  nullptr, &startup, &process);
+                                                  directory.c_str(), &startup, &process);
     const DWORD result = started ? ERROR_SUCCESS : GetLastError();
     DestroyEnvironmentBlock(environment);
     if (!started) return result;

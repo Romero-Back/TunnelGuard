@@ -195,6 +195,10 @@ def observe_egress(tunnel, version, tls_context):
     raise OSError("The second egress verification endpoint is unavailable")
 
 
+class EgressMismatch(OSError):
+    pass
+
+
 class EgressPolicy:
     def __init__(self, expected, access_check=None):
         self.access_check = access_check
@@ -218,7 +222,7 @@ class EgressPolicy:
             except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError) as error:
                 raise OSError("Could not verify the VPN egress") from error
             if first != second or first.version != version or first not in self.expected:
-                raise OSError("The VPN egress does not match the configuration")
+                raise EgressMismatch("The VPN egress does not match the configuration")
             if self.access_check:
                 self.access_check()
             self.confirmed[version] = (tunnel, time.monotonic() + EGRESS_VALIDITY, first)
@@ -320,9 +324,15 @@ def sandbox_profile(proxy_port):
 """
 
 
+class ProxyServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Socket handler exceptions can include addresses or request data.
+        pass
+
+
 @contextlib.contextmanager
 def proxy_server(policy, handler=ConnectHandler):
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+    with ProxyServer(("127.0.0.1", 0), handler) as server:
         server.tls_context = ssl.create_default_context()
         server.policy = policy
         worker = threading.Thread(target=server.serve_forever, daemon=True)

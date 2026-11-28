@@ -1,6 +1,5 @@
 """A Windows pilot for one explicitly selected Claude Desktop executable."""
 
-import csv
 import ctypes
 from ctypes import wintypes
 import importlib.util
@@ -14,9 +13,13 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
+
+from dashboard import Dashboard, PAGES
+from diagnostics import Event, Failure, Journal, error_details, release_version, safe_code
 
 if getattr(sys, "frozen", False):
     import tunnelguard_runner as guard
@@ -29,16 +32,21 @@ else:
     spec.loader.exec_module(guard)
 
 IP_UNICAST_IF = 31
-NO_WINDOW = 0x08000000
+WINDOWS_VERSION = release_version(RESOURCES)
+WAIT_TIMEOUT = 0x102
+WAIT_FAILED = 0xffffffff
+ALREADY_EXISTS = 183
+FILTER_NOT_FOUND = 0x80320003
 
 
 class Firewall:
     def __init__(self, file):
         self.dll = ctypes.WinDLL(str(file))
-        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel = kernel_api()
         self.kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         self.kernel.WaitForSingleObject.restype = wintypes.DWORD
+        self.kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.kernel.GetExitCodeProcess.restype = wintypes.BOOL
         pointer = ctypes.POINTER(wintypes.HANDLE)
         word = wintypes.LPWSTR
         number = wintypes.ULONG
@@ -48,7 +56,7 @@ class Firewall:
             "route": [word, ctypes.POINTER(number)],
             "interface": [number, ctypes.POINTER(ctypes.c_uint64)],
             "interface_name": [number, word, ctypes.c_size_t],
-            "launch": [word, word, pointer],
+            "launch": [word, word, pointer], "app_running": [word, ctypes.POINTER(wintypes.BOOL)],
         }
         for name, args in signatures.items():
             function = getattr(self.dll, "tg_" + name)
@@ -61,15 +69,46 @@ class Firewall:
         if result:
             raise OSError(f"{description} (Windows 0x{result:08X})")
 
+    @staticmethod
+    def require_ok(result, event):
+        if result:
+            raise Failure(event, result)
+
     def route_index(self, address):
         result = wintypes.ULONG()
-        self.require(self.route(str(address), ctypes.byref(result)), "Маршрут IPv4 недоступен")
+        self.require_ok(self.route(str(address), ctypes.byref(result)), Event.ROUTE_UNAVAILABLE)
         return result.value
 
     def interface_id(self, index):
         result = ctypes.c_uint64()
-        self.require(self.interface(index, ctypes.byref(result)), "Интерфейс VPN недоступен")
+        self.require_ok(self.interface(index, ctypes.byref(result)), Event.INTERFACE_CHANGED)
         return result.value
+
+    def process_active(self, process):
+        result = self.kernel.WaitForSingleObject(process, 0)
+        if result == WAIT_TIMEOUT:
+            return True
+        if result != 0:
+            code = ctypes.get_last_error() if result == WAIT_FAILED else result
+            raise Failure(Event.PROCESS_WAIT_FAILED, code)
+        code = wintypes.DWORD()
+        if not self.kernel.GetExitCodeProcess(process, ctypes.byref(code)):
+            raise Failure(Event.PROCESS_WAIT_FAILED, ctypes.get_last_error())
+        self.require_ok(code.value, Event.PROCESS_EXIT_FAILED)
+        return False
+
+    def ensure_closed(self, executable):
+        running = wintypes.BOOL()
+        self.require_ok(self.app_running(executable.name, ctypes.byref(running)), Event.PROCESS_CHECK_FAILED)
+        if running.value:
+            raise Failure(Event.PROCESS_RUNNING)
+
+
+def kernel_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
 
 
 class WindowsProxy:
@@ -87,12 +126,12 @@ class WindowsProxy:
     def tunnel(self):
         self.require_active()
         if self.firewall.interface_id(self.index) != self.identity:
-            raise OSError("Интерфейс изменился")
+            raise Failure(Event.INTERFACE_CHANGED)
         return self.identity, self.index
 
     def verify_route(self, address, expected):
         if address.version != 4 or self.tunnel() != expected or self.firewall.route_index(address) != self.index:
-            raise OSError("Маршрут не совпадает с выбранным интерфейсом")
+            raise Failure(Event.ROUTE_MISMATCH)
 
     def connect_bound(self, address, port, tunnel=None):
         tunnel = self.tunnel() if tunnel is None else tunnel
@@ -112,260 +151,468 @@ class WindowsProxy:
         guard.v2pro_interface = self.tunnel
         guard.verify_route = self.verify_route
         guard.connect_bound = self.connect_bound
+        self.verify_route(guard.DOH_ADDRESSES[0], self.tunnel())
         self.policy.authorize(self.tunnel(), 4, ssl.create_default_context())
 
 
 def configured_executable(value):
-    path = Path(value).expanduser().resolve(strict=True)
+    raw = Path(value).expanduser()
+    if not raw.is_absolute() or str(raw).startswith("\\\\"):
+        raise Failure(Event.EXECUTABLE_INVALID)
+    path = raw.resolve(strict=True)
     if not path.is_file() or path.name.casefold() != "claude.exe" or str(path).startswith("\\\\"):
-        raise OSError("Укажи локальный исполняемый файл Claude.exe")
+        raise Failure(Event.EXECUTABLE_INVALID)
     return path
 
 
-def ensure_closed(executable):
-    result = subprocess.check_output(
-        [str(Path(os.environ["SystemRoot"]) / "System32/tasklist.exe"),
-         "/FI", f"IMAGENAME eq {executable.name}", "/FO", "CSV", "/NH"],
-        creationflags=NO_WINDOW, timeout=8
-    )
-    entries = csv.reader(result.decode("oem", errors="replace").splitlines())
-    if any(row and row[0].casefold() == executable.name.casefold() for row in entries):
-        raise OSError("Закрой все окна и процессы Claude перед защищённым запуском")
-
-
 class App(tk.Tk):
-    def __init__(self, firewall):
+    def __init__(self, firewall, settings, journal):
         super().__init__()
-        self.title("TunnelGuard · Windows Preview")
-        self.geometry("605x410")
-        self.resizable(False, False)
+        self.title(f"TunnelGuard · Windows Preview {WINDOWS_VERSION}")
+        self.iconbitmap(default=str(RESOURCES / "TunnelGuard.ico"))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.firewall = firewall
+        self.settings = settings
+        self.journal = journal
         self.events = queue.Queue()
         self.busy = False
+        self.closing = False
         self.stop = threading.Event()
-        self.worker = None
-        self.settings = Path(os.environ["LOCALAPPDATA"]) / "TunnelGuard/windows-preview.json"
-        try:
-            saved = json.loads(self.settings.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            saved = {}
-        self.executable = tk.StringVar(value=saved.get("executable", ""))
-        self.index = tk.StringVar(value=saved.get("interface", ""))
-        self.expected = tk.StringVar(value=saved.get("ipv4", ""))
-        self.status = tk.StringVar(value="Укажи Claude.exe, индекс VPN-интерфейса и разрешённый IPv4.")
-
-        panel = ttk.Frame(self, padding=22)
-        panel.pack(fill="both", expand=True)
-        panel.columnconfigure(0, weight=1)
-        ttk.Label(panel, text="TunnelGuard", font=("Segoe UI", 21, "bold")).grid(row=0, columnspan=2, sticky="w")
-        ttk.Label(panel, text="Windows 11 x64 · тестовая версия", style="TLabel").grid(row=1, columnspan=2, sticky="w", pady=(0, 14))
-        ttk.Label(panel, text="Выбранный файл Claude.exe").grid(row=2, columnspan=2, sticky="w")
-        ttk.Entry(panel, textvariable=self.executable).grid(row=3, column=0, sticky="ew", pady=(3, 10))
-        self.choose = ttk.Button(panel, text="Выбрать…", command=self.browse)
-        self.choose.grid(row=3, column=1, padx=(8, 0), sticky="n")
-        fields = ttk.Frame(panel)
-        fields.grid(row=4, columnspan=2, sticky="ew")
-        ttk.Label(fields, text="Индекс VPN-интерфейса").grid(row=0, column=0, sticky="w")
-        ttk.Label(fields, text="Разрешённый IPv4 выхода").grid(row=0, column=1, sticky="w", padx=12)
-        ttk.Entry(fields, textvariable=self.index, width=25).grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(fields, textvariable=self.expected, width=25).grid(row=1, column=1, sticky="w", padx=12, pady=4)
-        self.detect = ttk.Button(fields, text="Найти маршрут", command=self.detect_route)
-        self.detect.grid(row=1, column=2, sticky="w")
-        ttk.Label(panel, textvariable=self.status, wraplength=540, justify="left").grid(
-            row=5, columnspan=2, sticky="w", pady=17)
-        actions = ttk.Frame(panel)
-        actions.grid(row=6, columnspan=2, sticky="w")
-        self.launch = ttk.Button(actions, text="Проверить и запустить", command=self.start)
-        self.launch.pack(side="left")
-        self.check = ttk.Button(actions, text="Проверить сеть", command=self.check_network)
-        self.check.pack(side="left", padx=(8, 0))
-        self.lock = ttk.Button(actions, text="Блокировать сеть", command=self.block)
-        self.lock.pack(side="left", padx=8)
-        self.interrupt = ttk.Button(actions, text="Остановить", command=self.stop.set, state="disabled")
-        self.interrupt.pack(side="left")
-        self.unlock = ttk.Button(panel, text="Снять блокировку…", command=self.unblock)
-        self.unlock.grid(row=7, columnspan=2, sticky="w", pady=10)
+        self.detected_index = None
+        self.saved = self.load_settings()
+        self.executable = tk.StringVar(value=self.saved.get("executable", ""))
+        self.index = tk.StringVar(value=self.saved.get("interface", ""))
+        self.expected = tk.StringVar(value=self.saved.get("ipv4", ""))
+        self.heading = tk.StringVar(value="Проверь настройки защиты")
+        self.status = tk.StringVar(value="Укажи Claude.exe и параметры VPN в разделе «Настройки».")
+        self.route_state = tk.StringVar(value="Текущий маршрут ещё не проверялся")
+        self.network_state = tk.StringVar(value="Требуется проверка")
+        self.filter_state = tk.StringVar(value="Блокировка WFP не подтверждена")
+        self.journal_state = tk.StringVar()
+        self.restore_filter_status()
+        self.executable.trace_add("write", self.executable_changed)
+        self.index.trace_add("write", self.network_changed)
+        self.expected.trace_add("write", self.network_changed)
+        mode = self.saved.get("mode") == "simple"
+        appearance = self.saved.get("appearance", "system")
+        self.dashboard = Dashboard(self, "simple" if mode else "expert",
+                                   appearance if appearance in ("light", "dark") else "system")
+        self.record(Event.READY)
         self.after(100, self.poll)
 
+    def load_settings(self):
+        try:
+            saved = json.loads(self.settings.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                raise ValueError
+            return {key: value for key, value in saved.items() if isinstance(value, str)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            self.journal.record(Event.SETTINGS_INVALID, error)
+            return {}
+
+    def persist(self, **changes):
+        pending = self.settings.with_suffix(".tmp")
+        updated = {**self.saved, **changes}
+        try:
+            self.settings.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_text(json.dumps(updated), encoding="utf-8")
+            pending.replace(self.settings)
+        except OSError as error:
+            raise Failure(Event.SETTINGS_FAILED) from error
+        self.saved = updated
+
+    def record(self, event, error=None):
+        self.journal.record(event, error)
+        self.dashboard.refresh_journal()
+        if self.journal.storage_failed:
+            self.journal_state.set("Запись на диск недоступна. События этого сеанса можно сохранить вручную.")
+
+    def set_status(self, event, error=None, *, heading=None, detail=None):
+        if heading is not None:
+            self.heading.set(heading)
+        self.record(event, error)
+        self.status.set(detail or event.value + ".")
+
+    def show_failure(self, fallback, error):
+        event = error.event if isinstance(error, Failure) else fallback
+        detail = event.value
+        kind, code = error_details(error)
+        code = safe_code(code)
+        if code is not None:
+            detail += f" (0x{code & 0xffffffff:08X})"
+        if event == Event.WFP_BLOCK_FAILED and code == ALREADY_EXISTS:
+            detail += ". Уже есть правила для другого файла. Закрой Claude перед сменой защищаемого файла"
+        if event == Event.LAUNCH_FAILED and code in (5, 1168, 1314):
+            detail += ". Открой TunnelGuard из рабочего стола той же учётной записи, где установлен Claude"
+        if kind == "tls_certificate":
+            detail += ". Проверка сертификата контрольного HTTPS-сервиса не пройдена"
+        if kind == "timeout":
+            detail += ". Истекло время ожидания"
+        self.set_status(event, error, heading="Требуется внимание", detail=detail + ".")
+
+    def report_callback_exception(self, _type, value, _traceback):
+        self.show_failure(Event.UI_FAILED, value)
+
+    def network_changed(self, *_):
+        self.network_state.set("Требуется проверка")
+        self.heading.set("Проверь настройки защиты")
+
+    def executable_changed(self, *_):
+        self.filter_state.set("Блокировка WFP не подтверждена")
+        self.heading.set("Проверь настройки защиты")
+
+    def restore_filter_status(self):
+        if not self.executable.get():
+            return
+        try:
+            executable = configured_executable(self.executable.get())
+            self.firewall.require_ok(self.firewall.status(str(executable)), Event.WFP_STATUS_FAILED)
+        except (OSError, ValueError, RuntimeError) as error:
+            if not isinstance(error, Failure) or error.code != FILTER_NOT_FOUND:
+                self.journal.record(Event.WFP_STATUS_FAILED, error)
+        else:
+            self.filter_state.set("Выбранный файл заблокирован WFP")
+            self.journal.record(Event.WFP_BLOCKED)
+
+    def toggle_mode(self):
+        mode = "expert" if self.dashboard.mode == "simple" else "simple"
+        if mode == "simple":
+            self.dashboard.expert_geometry = self.geometry()
+        self.dashboard.mode = mode
+        self.dashboard.view()
+        self.save_appearance(mode=mode)
+
+    def set_appearance(self, theme):
+        self.dashboard.appearance = theme
+        self.dashboard.view()
+        self.save_appearance(appearance=theme)
+
+    def save_appearance(self, **changes):
+        try:
+            self.persist(**changes)
+        except OSError as error:
+            self.show_failure(Event.SETTINGS_FAILED, error)
+
     def browse(self):
-        result = filedialog.askopenfilename(filetypes=[("Claude.exe", "Claude.exe"), ("EXE", "*.exe")])
+        if self.busy:
+            return
+        result = filedialog.askopenfilename(parent=self, filetypes=[("Claude.exe", "Claude.exe"), ("EXE", "*.exe")])
         if result:
             self.executable.set(result)
 
     def detect_route(self):
+        if self.busy:
+            return
+        self.detected_index = None
         try:
             index = self.firewall.route_index(guard.DOH_ADDRESSES[0])
-            self.index.set(str(index))
             alias = ctypes.create_unicode_buffer(257)
-            self.firewall.require(self.firewall.interface_name(index, alias, len(alias)), "Имя интерфейса недоступно")
-            self.status.set(f"Текущий маршрут: {alias.value} (индекс {index}). Сверь его с адаптером VPN.")
+            self.firewall.require_ok(self.firewall.interface_name(index, alias, len(alias)), Event.ROUTE_UNAVAILABLE)
         except OSError as error:
-            self.status.set(str(error))
+            self.route_state.set("Маршрут недоступен")
+            self.show_failure(Event.ROUTE_UNAVAILABLE, error)
+        else:
+            self.detected_index = index
+            self.route_state.set(f"{alias.value} · индекс {index}")
+            self.set_status(Event.ROUTE_FOUND, detail="Сверь найденный интерфейс с именем адаптера VPN.")
+        self.dashboard.refresh()
 
-    def save(self, executable):
-        self.settings.parent.mkdir(exist_ok=True)
-        pending = self.settings.with_suffix(".tmp")
-        pending.write_text(json.dumps(dict(executable=str(executable), interface=self.index.get(),
-                                           ipv4=self.expected.get())), encoding="utf-8")
-        pending.replace(self.settings)
-
-    def block(self):
-        try:
-            executable = configured_executable(self.executable.get())
-            self.firewall.require(self.firewall.lock(str(executable)), "Не удалось записать блокировку WFP")
-            self.save(executable)
-            self.status.set("Прямые соединения выбранного Claude.exe заблокированы.")
-        except (OSError, RuntimeError) as error:
-            self.status.set(str(error))
-
-    def unblock(self):
-        if self.busy or not messagebox.askyesno("TunnelGuard", "Разрешить прямые соединения для ранее выбранного файла?"):
+    def use_route(self):
+        if self.busy or self.detected_index is None:
             return
-        try:
-            self.firewall.require(self.firewall.unlock(), "Не удалось снять блокировку WFP")
-            self.status.set("Блокировка снята. Прямые соединения снова возможны.")
-        except OSError as error:
-            self.status.set(str(error))
+        self.index.set(str(self.detected_index))
 
     def network_parameters(self):
         try:
             index = int(self.index.get())
             expected = ipaddress.IPv4Address(self.expected.get().strip())
-        except ValueError:
-            raise ValueError("Нужны индекс интерфейса и разрешённый публичный IPv4.") from None
-        if index < 1 or index > 0xffffffff or not guard.public_address(expected):
-            raise ValueError("Нужны индекс интерфейса и разрешённый публичный IPv4.")
+        except ValueError as error:
+            raise Failure(Event.VPN_INVALID) from error
+        if not 1 <= index <= 0xffffffff or not guard.public_address(expected):
+            raise Failure(Event.VPN_INVALID)
         return index, expected
 
-    def begin(self, status, operation, arguments):
+    def save_vpn(self):
+        if self.busy:
+            return
+        try:
+            index, expected = self.network_parameters()
+            self.persist(interface=str(index), ipv4=str(expected))
+        except OSError as error:
+            self.show_failure(Event.SETTINGS_FAILED, error)
+        else:
+            self.set_status(Event.SETTINGS_SAVED)
+
+    def apply_block(self, executable):
+        self.firewall.require_ok(self.firewall.lock(str(executable)), Event.WFP_BLOCK_FAILED)
+        self.firewall.require_ok(self.firewall.status(str(executable)), Event.WFP_STATUS_FAILED)
+        self.filter_state.set("Выбранный файл заблокирован WFP")
+        self.record(Event.WFP_BLOCKED)
+
+    def block(self):
+        if self.busy:
+            return
+        try:
+            executable = configured_executable(self.executable.get())
+            self.apply_block(executable)
+            self.persist(executable=str(executable))
+        except (OSError, ValueError, RuntimeError) as error:
+            self.show_failure(Event.EXECUTABLE_INVALID, error)
+        else:
+            self.status.set(Event.WFP_BLOCKED.value + ".")
+
+    def unblock(self):
+        if self.busy or not messagebox.askyesno("TunnelGuard", "Разрешить прямые соединения для ранее выбранного файла?", parent=self):
+            return
+        try:
+            self.firewall.require_ok(self.firewall.unlock(), Event.WFP_UNBLOCK_FAILED)
+        except OSError as error:
+            self.show_failure(Event.WFP_UNBLOCK_FAILED, error)
+        else:
+            self.filter_state.set("Блокировка WFP снята")
+            self.set_status(Event.WFP_UNBLOCKED, heading="Защита требует настройки")
+
+    def begin(self, event, operation, arguments):
         self.busy = True
         self.stop.clear()
-        self.status.set(status)
-        for widget in (self.choose, self.detect, self.launch, self.check, self.lock, self.unlock):
-            widget.configure(state="disabled")
-        self.interrupt.configure(state="normal")
-        self.worker = threading.Thread(target=operation, args=arguments)
-        self.worker.start()
+        self.last_error = None
+        self.network_state.set("Проверка…")
+        self.set_status(event, heading="Проверяем защиту")
+        self.dashboard.refresh()
+        worker = threading.Thread(target=self.run_operation, args=(operation, arguments))
+        worker.start()
+
+    def run_operation(self, operation, arguments):
+        try:
+            operation(*arguments)
+        except Exception as error:
+            if not self.stop.is_set() or isinstance(error, Failure):
+                self.events.put(("failed", error))
+        finally:
+            self.events.put(("finished", None))
 
     def check_network(self):
-        try:
-            settings = self.network_parameters()
-        except ValueError as error:
-            self.status.set(str(error))
+        if self.busy:
             return
-        self.begin("Проверяю маршрут и IPv4 без запуска Claude…", self.verify, settings)
+        try:
+            index, expected = self.network_parameters()
+        except OSError as error:
+            self.show_failure(Event.VPN_INVALID, error)
+            return
+        self.begin(Event.NETWORK_CHECK, self.verify, (index, expected))
+
+    def check_vpn(self, index, expected, *, cancel_check=False):
+        vpn = WindowsProxy(self.firewall, index, expected)
+        if cancel_check:
+            vpn.stopped = self.stop
+        try:
+            vpn.preflight()
+        except guard.EgressMismatch as error:
+            raise Failure(Event.EGRESS_MISMATCH) from error
+        except OSError as error:
+            cause = error.__cause__
+            if isinstance(cause, Failure):
+                raise cause from None
+            raise
+        self.events.put(("network_ok", None))
+        return vpn
 
     def verify(self, index, expected):
-        try:
-            vpn = WindowsProxy(self.firewall, index, expected)
-            vpn.stopped = self.stop
-            vpn.preflight()
-            self.events.put(("status", "Выбранный маршрут и IPv4 подтверждены. Claude не запускался."))
-        except (OSError, subprocess.SubprocessError, ValueError):
-            self.events.put(("status", "Сетевая проверка не пройдена. Сверь VPN-интерфейс и разрешённый IPv4."))
-        finally:
-            self.events.put(("finished", ""))
+        self.check_vpn(index, expected, cancel_check=True)
 
     def start(self):
+        if self.busy:
+            return
         try:
             executable = configured_executable(self.executable.get())
             index, expected = self.network_parameters()
-            self.firewall.require(self.firewall.lock(str(executable)), "Не удалось записать блокировку WFP")
-            self.save(executable)
+            self.apply_block(executable)
+            self.persist(executable=str(executable), interface=str(index), ipv4=str(expected))
         except (OSError, ValueError, RuntimeError) as error:
-            self.status.set(str(error))
+            self.show_failure(Event.EXECUTABLE_INVALID, error)
             return
         profile = self.settings.parent / "PreviewProfile"
-        self.begin("Выбранный файл заблокирован. Проверяю маршрут и IPv4…",
-                   self.session, (executable, index, expected, profile))
+        self.begin(Event.SESSION_START, self.session, (executable, index, expected, profile))
 
     def session(self, executable, index, expected, profile):
         process = wintypes.HANDLE()
         permit = wintypes.HANDLE()
-        vpn = None
         try:
-            ensure_closed(executable)
-            vpn = WindowsProxy(self.firewall, index, expected)
-            vpn.preflight()
+            self.firewall.ensure_closed(executable)
+            vpn = self.check_vpn(index, expected)
             with guard.proxy_server(vpn.policy) as server:
                 try:
-                    ensure_closed(executable)
+                    self.firewall.ensure_closed(executable)
                     if self.stop.is_set():
                         return
                     port = server.server_address[1]
-                    self.firewall.require(self.firewall.allow(str(executable), port, ctypes.byref(permit)),
-                                          "Не удалось разрешить единственный порт прокси")
+                    self.firewall.require_ok(self.firewall.allow(str(executable), port, ctypes.byref(permit)),
+                                             Event.WFP_PERMIT_FAILED)
+                    if self.stop.is_set():
+                        return
                     args = [str(executable), f"--user-data-dir={profile}", f"--proxy-server=http://127.0.0.1:{port}",
                             "--proxy-bypass-list=<-loopback>", "--disable-quic",
                             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"]
                     command = ctypes.create_unicode_buffer(subprocess.list2cmdline(args))
-                    self.firewall.require(self.firewall.launch(str(executable), command, ctypes.byref(process)),
-                                          "Claude не запустился под обычной учётной записью")
-                    self.events.put(("status", "Проверка IPv4 прошла. Доступ выбранного файла только через локальный прокси."))
+                    self.firewall.require_ok(self.firewall.launch(str(executable), command, ctypes.byref(process)),
+                                             Event.LAUNCH_FAILED)
+                    self.events.put(("active", None))
                     while not self.stop.wait(0.5):
-                        if self.firewall.kernel.WaitForSingleObject(process, 0) != 0x102:
+                        if not self.firewall.process_active(process):
                             break
-                        self.firewall.require(self.firewall.status(str(executable)), "Блокировка WFP исчезла")
+                        self.firewall.require_ok(self.firewall.status(str(executable)), Event.WFP_STATUS_FAILED)
                         vpn.verify_route(guard.DOH_ADDRESSES[0], vpn.tunnel())
                 finally:
                     vpn.stopped.set()
                     if permit:
-                        self.firewall.require(self.firewall.close(permit), "Не удалось закрыть разрешение WFP")
+                        self.firewall.require_ok(self.firewall.close(permit), Event.WFP_REVOKE_FAILED)
                         permit = wintypes.HANDLE()
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            self.events.put(("status", f"Сеанс остановлен. {error}" if isinstance(error, OSError) else "Сетевая проверка не пройдена."))
-        else:
-            self.events.put(("status", "Прокси выключен. Блокировка выбранного файла сохранена."))
         finally:
             if permit:
                 self.firewall.close(permit)
             if process:
                 self.firewall.kernel.CloseHandle(process)
-            self.events.put(("finished", ""))
+        self.events.put(("closed", None))
 
     def poll(self):
         while not self.events.empty():
-            kind, text = self.events.get()
-            if kind == "status":
-                self.status.set(text)
-            else:
+            kind, payload = self.events.get_nowait()
+            if kind == "network_ok":
+                self.network_state.set("IPv4 подтверждён при проверке")
+                self.set_status(Event.NETWORK_OK, heading="Выход VPN подтверждён")
+            elif kind == "active":
+                self.set_status(Event.SESSION_ACTIVE, heading="Защищённый сеанс активен",
+                                detail="Для выбранного файла разрешён только локальный TCP-порт проверенного прокси.")
+            elif kind == "closed":
+                self.set_status(Event.SESSION_CLOSED, heading="Защищённый сеанс завершён")
+            elif kind == "failed":
+                self.last_error = payload
+                self.network_state.set("Требуется проверка")
+                if isinstance(payload, Failure) and payload.event == Event.WFP_STATUS_FAILED:
+                    self.filter_state.set("Блокировка WFP не подтверждена")
+                self.show_failure(Event.NETWORK_FAILED, payload)
+            elif kind == "finished":
+                if self.stop.is_set() and self.last_error is None and self.heading.get() != "Защищённый сеанс завершён":
+                    self.set_status(Event.SESSION_CLOSED, heading="Операция остановлена")
+                    self.network_state.set("Требуется проверка")
                 self.busy = False
-                for widget in (self.choose, self.detect, self.launch, self.check, self.lock, self.unlock):
-                    widget.configure(state="normal")
-                self.interrupt.configure(state="disabled")
-        self.after(100, self.poll)
+                self.dashboard.refresh()
+        if self.closing and not self.busy:
+            self.destroy()
+        else:
+            self.after(100, self.poll)
+
+    def export_journal(self):
+        path = filedialog.asksaveasfilename(parent=self, title="Сохранить журнал TunnelGuard", defaultextension=".jsonl",
+                                            initialfile="TunnelGuard-diagnostics.jsonl", filetypes=[("Журнал JSONL", "*.jsonl")])
+        if path:
+            try:
+                self.journal.export(path)
+            except OSError:
+                messagebox.showerror("TunnelGuard", "Не удалось сохранить журнал. Выбери доступный каталог и новое имя файла.", parent=self)
+            else:
+                self.journal_state.set("Журнал сохранён.")
+
+    def request_stop(self):
+        if self.busy and not self.stop.is_set():
+            self.stop.set()
+            self.set_status(Event.SESSION_STOP)
 
     def close(self):
-        self.stop.set()
-        if self.busy:
-            self.after(100, self.close)
-        else:
-            self.destroy()
+        self.closing = True
+        self.request_stop()
+        self.dashboard.refresh()
+
+
+def smoke_test(dll=RESOURCES / "tunnelguard_wfp.dll"):
+    firewall = Firewall(dll)
+    firewall.route_index(ipaddress.IPv4Address("127.0.0.1"))
+    firewall.ensure_closed(Path("tunnelguard-ci-missing-probe.exe"))
+    with tempfile.TemporaryDirectory(prefix="TunnelGuard CI ") as folder:
+        root = Path(folder)
+        journal = Journal(root / "Logs", WINDOWS_VERSION)
+        settings = root / "windows-preview.json"
+        settings.write_text("[]", encoding="utf-8")
+        try:
+            app = App(firewall, settings, journal)
+            # Make callback errors fail this verification instead of becoming journal entries.
+            def fail_callback(_type, error, _traceback):
+                raise error
+            app.report_callback_exception = fail_callback
+            for page in PAGES:
+                app.dashboard.view(page)
+                app.update()
+            app.toggle_mode()
+            app.update()
+            app.toggle_mode()
+            app.set_appearance("dark")
+            app.dashboard.view("Главная")
+            app.update()
+            app.check_network()  # Blank settings must fail without opening a network socket.
+            output = root / "export.jsonl"
+            journal.export(output)
+            exported = [json.loads(line)["event"] for line in output.read_text(encoding="utf-8").splitlines()]
+            assert {"settings_invalid", "ready", "vpn_invalid"}.issubset(exported)
+            assert not journal.storage_failed
+            app.destroy()
+        finally:
+            journal.close()
+
+
+def startup_message(message):
+    ctypes.windll.user32.MessageBoxW(None, message, "TunnelGuard", 0x10)
 
 
 def main():
-    firewall = Firewall(RESOURCES / "tunnelguard_wfp.dll")
-    app = App(firewall)
-    if not ctypes.windll.shell32.IsUserAnAdmin():
-        app.withdraw()
-        messagebox.showerror("TunnelGuard", "Запусти TunnelGuard с правами администратора для настройки Windows Filtering Platform.")
-        return
-    firewall.kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-    firewall.kernel.CreateMutexW.restype = wintypes.HANDLE
+    if sys.argv[1:] == ["--self-test"]:
+        try:
+            smoke_test()
+        except Exception:
+            return 1
+        return 0
+
+    folder = Path(os.environ["LOCALAPPDATA"]) / "TunnelGuard"
+    kernel = kernel_api()
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
     ctypes.set_last_error(0)
-    instance = firewall.kernel.CreateMutexW(None, False, "Local\\TunnelGuardWindowsPreview")
-    if not instance or ctypes.get_last_error() == 183:
-        if instance:
-            firewall.kernel.CloseHandle(instance)
-        app.withdraw()
-        messagebox.showerror("TunnelGuard", "Закрой другие экземпляры TunnelGuard, затем попробуй снова.")
-        return
+    instance = kernel.CreateMutexW(None, False, "Local\\TunnelGuardWindowsPreview")
+    mutex_error = ctypes.get_last_error()
+    if instance and mutex_error == ALREADY_EXISTS:
+        kernel.CloseHandle(instance)
+        startup_message("TunnelGuard уже открыт в этом сеансе Windows.")
+        return 1
+
+    journal = Journal(folder / "Logs", WINDOWS_VERSION)
+    journal.record(Event.STARTING)
     try:
+        if not instance:
+            raise Failure(Event.STARTUP_FAILED, mutex_error)
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            raise Failure(Event.ADMIN_REQUIRED)
+        firewall = Firewall(RESOURCES / "tunnelguard_wfp.dll")
+        app = App(firewall, folder / "windows-preview.json", journal)
         app.mainloop()
+        journal.record(Event.CLOSED)
+    except Exception as error:
+        event = error.event if isinstance(error, Failure) else Event.STARTUP_FAILED
+        journal.record(event, error)
+        message = event.value + "."
+        _, code = error_details(error)
+        if (code := safe_code(code)) is not None:
+            message += f" Код 0x{code & 0xffffffff:08X}."
+        if not journal.storage_failed:
+            message += "\n\nЖурнал: %LOCALAPPDATA%\\TunnelGuard\\Logs\\tunnelguard.jsonl"
+        startup_message(message)
+        return 1
     finally:
-        firewall.kernel.CloseHandle(instance)
+        journal.close()
+        if instance:
+            kernel.CloseHandle(instance)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

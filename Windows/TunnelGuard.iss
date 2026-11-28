@@ -1,7 +1,6 @@
 #define ReleaseVersion GetEnv("TUNNELGUARD_WINDOWS_VERSION")
 #if ReleaseVersion == ""
-  #undef ReleaseVersion
-  #define ReleaseVersion "0.1.1"
+  #error Set TUNNELGUARD_WINDOWS_VERSION from Windows/version.txt
 #endif
 
 [Setup]
@@ -18,6 +17,7 @@ ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.22000
 OutputDir=..
 OutputBaseFilename=TunnelGuard-Windows-x64-Setup
+SetupIconFile=TunnelGuard.ico
 UninstallDisplayIcon={app}\TunnelGuard.exe
 Compression=lzma2
 SolidCompression=yes
