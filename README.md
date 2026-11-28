@@ -1,6 +1,6 @@
 # TunnelGuard на macOS
 
-Для Windows 11 x64 доступны [установщик EXE и портативный ZIP](https://github.com/Romero-Back/TunnelGuard/releases/tag/windows-v0.1.1). [Инструкция для Windows](Windows/README.md).
+Для Windows 11 x64 доступна [версия 0.1.2 Preview с установщиком EXE и портативным ZIP](https://github.com/Romero-Back/TunnelGuard/releases/tag/windows-v0.1.2). [Инструкция для Windows](Windows/README.md).
 
 
 TunnelGuard — локальный kill switch для обычного Claude Desktop на macOS. Он запускает Claude с отдельными сетевыми правилами, которые пропускают его соединения только через выбранный VPN.
