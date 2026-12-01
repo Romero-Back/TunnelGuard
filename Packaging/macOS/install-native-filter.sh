@@ -51,6 +51,10 @@ trap 'cleanup' EXIT
 test ! -L "$target"
 printf '%s' "$definition" | /usr/bin/base64 -D > "$stage/new"
 /usr/bin/plutil -lint "$stage/new" >/dev/null
+profile=$(/usr/bin/plutil -extract ProgramArguments.4 raw -o - "$stage/new")
+case "$profile" in
+    Throne|Happ) /bin/sh "$resources/Scripts/refresh-native-pf.sh" "$profile" --check-profile ;;
+esac
 /usr/sbin/chown root:wheel "$stage/new"
 /bin/chmod 644 "$stage/new"
 

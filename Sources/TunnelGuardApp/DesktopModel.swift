@@ -464,7 +464,7 @@ final class DesktopModel: ObservableObject {
                 await observeNetwork()
                 if vpnDraft == observation?.vpnName { vpnDraft = nil }
             } catch {
-                self.error = "Настройка защиты не завершилась. Закрой Claude Desktop и Claude Code и попробуй ещё раз."
+                self.error = "Настройка защиты не завершилась. Проверь подключение VPN в режиме TUN и закрой Claude перед повторной попыткой."
             }
             operation = nil
             if error == nil { checkNetwork() }

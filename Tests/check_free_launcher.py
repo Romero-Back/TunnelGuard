@@ -48,7 +48,7 @@ class LauncherTest(unittest.TestCase):
 
     def test_pf_and_preflight_resolve_the_same_vpn(self):
         refresh = (Path(__file__).resolve().parents[1] / "Packaging/macOS/refresh-native-pf.sh").read_text()
-        resolver = refresh.split("iface=$(", 1)[1].split("\nrules() {", 1)[0].strip()[:-1]
+        resolver = refresh.split("iface=$(", 1)[1].split('\nif [ "${2-}"', 1)[0].strip()[:-1]
         v2pro = '\tagent domain:NetworkExtension type:VPN flags:0x3 desc:"VPN: V2Pro"\n'
         other = '\tagent domain:NetworkExtension type:VPN flags:0x3 desc:"VPN: Тест \\ VPN"\n'
         cases = [
@@ -72,6 +72,62 @@ class LauncherTest(unittest.TestCase):
                         text=True,
                     ).strip()
                     self.assertEqual(result, expected.get(profile, ""))
+
+    def test_userspace_tunnel_owners_match_pf_and_reject_ambiguity(self):
+        refresh = (Path(__file__).resolve().parents[1] / "Packaging/macOS/refresh-native-pf.sh").read_text()
+        resolver = "stats=$(" + refresh.split("stats=$(", 1)[1].split('\nif [ "${2-}"', 1)[0]
+        resolver = resolver.replace("/usr/sbin/netstat -anv -p kctl", 'printf "%s\\n" "$2"')
+        throne = "/Applications/Throne.app/Contents/MacOS/ThroneCore"
+        happ = "/Applications/Happ.app/Contents/MacOS/tun/sing-box"
+
+        def control(unit, process):
+            return f"kctl 0 0 0 0 0 0 {process} 1 0 0 0 0 1 0 0 {unit} 5 com.apple.net.utun_control\n"
+
+        interfaces = "utun8: flags=8051<UP,POINTOPOINT>\nutun9: flags=8051<UP,POINTOPOINT>\n"
+        conflict = '\tagent domain:NetworkExtension type:VPN desc:"VPN: Different"\n'
+        cases = [
+            (interfaces, control(9, "ThroneCore:111") + control(10, "sing-box:222"), {"Throne": "utun8", "Happ": "utun9"}),
+            (interfaces, control(9, "ThroneCore:333"), {}),
+            (interfaces, control(9, "ThroneCore:111") + control(9, "other:333"), {}),
+            (interfaces, control(9, "ThroneCore:111") + control(10, "ThroneCore:111"), {}),
+            (interfaces + conflict, control(10, "sing-box:222"), {}),
+            (interfaces.replace("<UP,", "<"), control(9, "ThroneCore:111"), {}),
+            (interfaces, control(10, "sing-box:444"), {}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            ps = Path(directory) / "ps"
+            ps.write_text(f'#!/bin/sh\ncase "$2" in\n111) echo "{throne}";;\n222) echo "{happ}";;\n'
+                          '333) echo /tmp/ThroneCore;;\n*) exit 1;;\nesac\n')
+            ps.chmod(0o700)
+            script = 'interfaces=$1; profile=$3;\n' + resolver.replace("/bin/ps ", f"{ps} ") + '\nprintf "%s" "$iface"'
+            for output, controls, expected in cases:
+                with self.subTest(expected=expected, controls=controls):
+                    owners = guard.user_tun_profiles(controls, {"111": throne, "222": happ, "333": "/tmp/ThroneCore"}.get)
+                    self.assertEqual(guard.vpn_interfaces(output, owners), expected)
+                    for profile in ("Throne", "Happ", "Different"):
+                        result = subprocess.check_output(["/bin/sh", "-c", script, "sh", output, controls, profile], text=True)
+                        self.assertEqual(result, expected.get(profile, ""))
+
+    def test_root_observation_expires_and_cannot_follow_a_reused_interface(self):
+        interface = "utun8: flags=8051<UP,POINTOPOINT,RUNNING> mtu 1500 index 27\n\tgeneration id: 122\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "owners"
+            path.write_text("test-boot\nutun8 Throne 27 122\n", encoding="ascii")
+            metadata = SimpleNamespace(st_mode=0o100644, st_uid=0, st_mtime=100)
+            with patch.object(guard, "USER_TUN_STATE", path), patch.object(guard.os, "fstat", return_value=metadata), \
+                 patch.object(guard, "command_output", return_value="test-boot\n") as sysctl, \
+                 patch.object(guard.time, "time", return_value=105):
+                self.assertEqual(guard.trusted_user_tun_profiles(interface), {"utun8": "Throne"})
+                self.assertEqual(guard.trusted_user_tun_profiles(interface.replace("122", "123")), {})
+                self.assertEqual(guard.trusted_user_tun_profiles(interface.replace("index 27", "index 28")), {})
+                metadata.st_mtime = 89
+                self.assertEqual(guard.trusted_user_tun_profiles(interface), {})
+                metadata.st_mtime = 100
+                sysctl.return_value = "other-boot\n"
+                self.assertEqual(guard.trusted_user_tun_profiles(interface), {})
+                sysctl.return_value = "test-boot\n"
+                metadata.st_uid = 501
+                self.assertEqual(guard.trusted_user_tun_profiles(interface), {})
 
     @unittest.skipUnless(sys.platform == "darwin", "requires the macOS sandbox")
     def test_child_socket_access(self):

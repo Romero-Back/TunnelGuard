@@ -70,17 +70,51 @@ def vpn_profile():
     raise OSError("Unknown VPN configuration")
 
 
-def vpn_interfaces(output):
+USER_TUN_OWNERS = {
+    "/Applications/Throne.app/Contents/MacOS/ThroneCore": "Throne",
+    "/Applications/Happ.app/Contents/MacOS/Happ": "Happ",
+    "/Applications/Happ.app/Contents/MacOS/happd": "Happ",
+    "/Applications/Happ.app/Contents/MacOS/core/xray": "Happ",
+    "/Applications/Happ.app/Contents/MacOS/tun/sing-box": "Happ",
+}
+USER_TUN_STATE = "/var/run/tunnelguard-vpn-owners"
+
+
+def user_tun_profiles(controls, owner):
+    sockets = {}
+    for line in controls.splitlines():
+        fields = line.split()
+        if (len(fields) != 19 or fields[0] != "kctl" or fields[-1] != "com.apple.net.utun_control"
+                or not re.fullmatch(r"[1-9][0-9]{0,3}", fields[-3]) or int(fields[-3]) > 1000):
+            continue
+        sockets.setdefault(f"utun{int(fields[-3]) - 1}", []).append(fields[7])
+    profiles = {}
+    for interface, processes in sockets.items():
+        if len(processes) != 1:
+            continue
+        match = re.fullmatch(r"(?:ThroneCore|Happ|happd|xray|sing-box):([1-9][0-9]*)", processes[0])
+        if match and (profile := USER_TUN_OWNERS.get(owner(match[1]))):
+            profiles[interface] = profile
+    return profiles
+
+
+def vpn_interfaces(output, userspace=None):
     profiles_by_interface = {}
+    active = set()
     interface = None
     for line in output.split("\n"):
         if not line.startswith((" ", "\t")):
             match = re.match(r"(utun[0-9]{1,3}): flags=[0-9a-f]+<([^>]+)>", line)
             interface = match[1] if match and match[2].split(",")[0] == "UP" else None
+            if interface:
+                active.add(interface)
         elif interface and re.match(r"^[ \t]+agent domain:NetworkExtension type:VPN(?:[ \t]|$)", line):
             match = re.search(r'(?:^|[ \t])desc:"VPN: ([^"]*)"(?:[ \t]|$)', line)
             if match:
                 profiles_by_interface.setdefault(interface, set()).add(match[1])
+    for name, profile in (userspace or {}).items():
+        if name in active:
+            profiles_by_interface.setdefault(name, set()).add(profile)
     interfaces_by_profile = {}
     for name, profiles in profiles_by_interface.items():
         for profile in profiles:
@@ -91,8 +125,57 @@ def vpn_interfaces(output):
     }
 
 
+def trusted_user_tun_profiles(interfaces):
+    try:
+        fd = os.open(USER_TUN_STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, encoding="ascii") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022
+                    or not 0 <= time.time() - metadata.st_mtime <= 15):
+                return {}
+            records = stream.read(1024).splitlines()
+        if not records or records[0] != command_output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").strip():
+            return {}
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return {}
+    identity = {}
+    name = None
+    for line in interfaces.splitlines():
+        if not line.startswith((" ", "\t")):
+            match = re.fullmatch(r"(utun[0-9]{1,3}): flags=[0-9a-f]+<UP[,>].* index ([0-9]+)", line)
+            name, index = match.groups() if match else (None, None)
+        elif name and (match := re.fullmatch(r"\s+generation id: ([0-9]+)", line)):
+            identity[name] = (index, match[1])
+    profiles = {}
+    for record in records[1:]:
+        fields = record.split()
+        if len(fields) != 4:
+            return {}
+        name, profile, index, generation = fields
+        if profile not in ("Throne", "Happ") or name in profiles:
+            return {}
+        if identity.get(name) == (index, generation):
+            profiles[name] = profile
+    return profiles
+
+
 def detected_vpn_interfaces():
-    return vpn_interfaces(command_output("/sbin/ifconfig", "-v"))
+    def owner(pid):
+        try:
+            return command_output("/bin/ps", "-p", pid, "-o", "comm=").strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    interfaces = command_output("/sbin/ifconfig", "-v")
+    try:
+        controls = command_output("/usr/sbin/netstat", "-anv", "-p", "kctl")
+    except (OSError, subprocess.SubprocessError):
+        controls = ""
+    if any(line.startswith("kctl ") for line in controls.splitlines()):
+        profiles = user_tun_profiles(controls, owner)
+    else:
+        profiles = trusted_user_tun_profiles(interfaces)
+    return vpn_interfaces(interfaces, profiles)
 
 
 def v2pro_interface():
