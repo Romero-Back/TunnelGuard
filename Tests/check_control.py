@@ -11,6 +11,24 @@ spec.loader.exec_module(native)
 control = native.control
 
 
+class VPNDiscoveryTest(unittest.TestCase):
+    def test_suggests_only_one_known_client_for_both_probe_routes(self):
+        cases = [
+            (("utun8", "utun8"), {"Throne": "utun8", "Happ": "utun9"}, "Throne"),
+            (("utun9", "utun9"), {"Throne": "utun8", "Happ": "utun9"}, "Happ"),
+            (("utun8", "utun9"), {"Throne": "utun8", "Happ": "utun9"}, None),
+            (("utun8", None), {"Throne": "utun8"}, None),
+            (("en0", "en0"), {"Throne": "utun8"}, None),
+            (("utun8", "utun8"), {"Throne": "utun8", "Happ": "utun8"}, None),
+        ]
+        for routes, choices, expected in cases:
+            with self.subTest(routes=routes, choices=choices), \
+                 patch.object(native.guard, "route_interface", side_effect=routes):
+                self.assertEqual(control.suggested_vpn(native.guard, choices), expected)
+        with patch.object(native.guard, "route_interface", side_effect=OSError):
+            self.assertIsNone(control.suggested_vpn(native.guard, {"Throne": "utun8"}))
+
+
 class EmergencyTest(unittest.TestCase):
     def test_pause_and_resume_do_not_reauthorize_an_old_proxy(self):
         with tempfile.TemporaryDirectory() as directory:

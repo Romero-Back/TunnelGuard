@@ -6,6 +6,7 @@ struct NetworkObservation: Decodable, Equatable, Sendable {
     let interface: String?
     let vpnName: String?
     let vpnChoices: [String: String]?
+    let suggestedVPN: String?
     let routeIPv4: Bool?
     let routeIPv6: Bool?
     let filter: Filter
@@ -14,7 +15,8 @@ struct NetworkObservation: Decodable, Equatable, Sendable {
     let codeActive: Bool?
     let codeAuthorized: Bool?
 
-    static let unavailable = Self(interface: nil, vpnName: nil, vpnChoices: nil, routeIPv4: nil, routeIPv6: nil,
+    static let unavailable = Self(interface: nil, vpnName: nil, vpnChoices: nil, suggestedVPN: nil,
+                                  routeIPv4: nil, routeIPv6: nil,
                                   filter: .unknown, filterRuns: nil, paused: nil, codeActive: nil, codeAuthorized: nil)
 }
 

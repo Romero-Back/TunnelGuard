@@ -13,9 +13,9 @@
     <key>CFBundleIconFile</key>
     <string>TunnelGuard</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.9</string>
+    <string>0.5.10</string>
     <key>CFBundleVersion</key>
-    <string>17</string>
+    <string>18</string>
     <key>SUFeedURL</key>
     <string>https://github.com/Romero-Back/TunnelGuard/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>

@@ -186,11 +186,15 @@ def v2pro_interface():
     return name, socket.if_nametoindex(name)
 
 
-def verify_route(address, tunnel):
+def route_interface(address):
     family = "-inet" if address.version == 4 else "-inet6"
     route = command_output("/sbin/route", "-n", "get", family, str(address))
     interface = re.search(r"^\s*interface: (\S+)", route, re.MULTILINE)
-    if not interface or interface[1] != tunnel[0] or v2pro_interface() != tunnel:
+    return interface[1] if interface else None
+
+
+def verify_route(address, tunnel):
+    if route_interface(address) != tunnel[0] or v2pro_interface() != tunnel:
         raise OSError("The current route does not use the selected VPN tunnel")
 
 

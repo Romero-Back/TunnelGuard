@@ -31,30 +31,41 @@ struct PreferencesView: View {
         let current = model.observation?.vpnName
         let detected = model.observation?.vpnChoices ?? [:]
         let installed = Set(["Throne", "Happ"].filter { FileManager.default.fileExists(atPath: "/Applications/\($0).app") })
-        let selected = model.vpnDraft ?? current
+        let automatic = model.vpnDraft == nil
+        let suggestion = model.observation?.suggestedVPN
+        let selected = model.vpnDraft ?? suggestion
         let profiles = Set(detected.keys).union(installed).union([current, model.vpnDraft].compactMap { $0 })
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        let canApply = selected.map { detected[$0] != nil || installed.contains($0) } == true &&
+        let canApply = selected.map { detected[$0] != nil || (!automatic && installed.contains($0)) } == true &&
             (selected != current || !model.filterConfigured) &&
             !model.hasSession && model.observation?.codeActive != true
         return VStack(alignment: .leading, spacing: 12) {
             Text("Интерфейс VPN").font(.headline)
             HStack {
-                Picker("VPN", selection: Binding(get: { selected }, set: { model.vpnDraft = $0 })) {
-                    if selected == nil { Text("Выбери VPN").tag(String?.none) }
+                Picker("VPN", selection: $model.vpnDraft) {
+                    Text("Автопоиск").tag(String?.none)
                     ForEach(profiles, id: \.self) { profile in
                         Text("\(profile) · \(detected[profile] ?? (installed.contains(profile) ? "Требуется проверка" : "Недоступен"))")
                             .tag(Optional(profile))
                     }
                 }
                 .disabled(detected.isEmpty && installed.isEmpty)
-                Button("Применить") { model.applyVPN(selected) }
+                Button("Применить") {
+                    if let selected { model.applyVPN(selected, detectedAutomatically: automatic) }
+                }
                     .disabled(!canApply)
             }
             Text("Текущий выбор · \(current ?? "Недоступен")")
                 .font(.caption).foregroundStyle(.secondary)
             if model.hasSession || model.observation?.codeActive == true {
                 Text("Закрой Claude Desktop и Claude Code, чтобы сменить VPN.").foregroundStyle(.secondary)
+            } else if automatic {
+                if let suggestion, let interface = detected[suggestion] {
+                    Text("Найден VPN · \(suggestion) · \(interface)").foregroundStyle(.secondary)
+                } else {
+                    Text("Однозначный VPN-маршрут не найден. Подключи VPN в режиме TUN или выбери клиент вручную.")
+                        .foregroundStyle(.secondary)
+                }
             } else if let selected, detected[selected] == nil, installed.contains(selected) {
                 Text("Подключи \(selected) в режиме TUN. TunnelGuard подтвердит владельца туннеля при применении.")
                     .foregroundStyle(.secondary)

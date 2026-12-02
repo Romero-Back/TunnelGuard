@@ -449,7 +449,7 @@ final class DesktopModel: ObservableObject {
         applyVPN(nil)
     }
 
-    func applyVPN(_ profile: String?) {
+    func applyVPN(_ profile: String?, detectedAutomatically: Bool = false) {
         guard operation == nil, !hasSession, observation?.codeActive != true else { return }
         operation = .settingUp
         networkState = .unchecked
@@ -459,10 +459,17 @@ final class DesktopModel: ObservableObject {
         let runtime = self.runtime
         Task {
             do {
-                try await Task.detached { try runtime.installFilter(vpnName: profile) }.value
+                try await Task.detached {
+                    if detectedAutomatically, runtime.observe().suggestedVPN != profile {
+                        throw DesktopError.networkBlocked
+                    }
+                    try runtime.installFilter(vpnName: profile)
+                }.value
                 filterConfigured = runtime.filterConfigured
                 await observeNetwork()
                 if vpnDraft == observation?.vpnName { vpnDraft = nil }
+            } catch DesktopError.networkBlocked where detectedAutomatically {
+                self.error = "Маршрут VPN изменился. Дождись нового результата автопоиска."
             } catch {
                 self.error = "Настройка защиты не завершилась. Проверь подключение VPN в режиме TUN и закрой Claude перед повторной попыткой."
             }

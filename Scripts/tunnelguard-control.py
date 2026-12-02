@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -87,15 +88,32 @@ def configured_addresses():
     return [selected] if selected and selected in allowed else [address for address in allowed if address]
 
 
+def suggested_vpn(guard, choices):
+    if not choices:
+        return None
+    try:
+        # Check both halves of IPv4, including clients that install two /1 routes.
+        first = guard.route_interface(guard.DOH_ADDRESSES[0])
+        second = guard.route_interface(ipaddress.IPv4Address("149.112.112.112"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not first or first != second:
+        return None
+    matches = [name for name, interface in choices.items() if interface == first]
+    return matches[0] if len(matches) == 1 else None
+
+
 def monitor(guard):
     result = dict(interface=None, routeIPv4=None, routeIPv6=None, filter="unknown", filterRuns=None,
-                  paused=None, codeActive=code_active(), codeAuthorized=None, vpnName=None, vpnChoices=None)
+                  paused=None, codeActive=code_active(), codeAuthorized=None, vpnName=None, vpnChoices=None,
+                  suggestedVPN=None)
     try:
         result["vpnName"] = guard.vpn_profile()
     except OSError:
         pass
     try:
         result["vpnChoices"] = guard.detected_vpn_interfaces()
+        result["suggestedVPN"] = suggested_vpn(guard, result["vpnChoices"])
     except (OSError, subprocess.SubprocessError):
         pass
     try:
