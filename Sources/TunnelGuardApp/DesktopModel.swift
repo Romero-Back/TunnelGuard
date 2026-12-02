@@ -1,7 +1,10 @@
 import AppKit
 import Foundation
 import Network
+import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
 
 @MainActor
 final class DesktopModel: ObservableObject {
@@ -80,6 +83,7 @@ final class DesktopModel: ObservableObject {
     @Published var addressDraft = ""
     @Published private(set) var addressError: String?
     @Published var confirmStop = false
+    @Published var confirmRepair = false
     @Published private(set) var session: DesktopSession?
     @Published private(set) var activePID: Int?
     @Published private(set) var operation: Operation?
@@ -99,6 +103,14 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var diagnosticRunning = false
     @Published private(set) var emergencyAction = false
     @Published private(set) var hotkeyAvailable = false
+    @Published private(set) var loginStatus: SMAppService.Status = .notRegistered
+    @Published private(set) var loginError: String?
+    @Published private(set) var notificationsEnabled = false
+    @Published private(set) var notificationError: String?
+    @Published private(set) var requestingNotifications = false
+    private var lastErrorCode: DesktopError?
+    private var recoveryPending = false
+    private var nextRecoveryCheck = Date.distantPast
     private var heartbeat: Task<Void, Never>?
     private var observationRevision = 0
     private var hotkey: EmergencyShortcut?
@@ -143,10 +155,70 @@ final class DesktopModel: ObservableObject {
         if hasSession && operation == nil &&
             (current.filter != .healthy || filterStalled || current.routeIPv4 != true || current.paused != false) {
             record("Watchdog завершает сеанс Claude Desktop", warning: true)
-            stop()
+            stop(afterProtectionLoss: current.paused != true && !emergencyAction)
         } else {
             refresh()
+            if recoveryPending && recoveryReady && now >= nextRecoveryCheck {
+                nextRecoveryCheck = now.addingTimeInterval(15)
+                checkNetwork(recovering: true)
+            }
         }
+    }
+
+    private var recoveryReady: Bool {
+        !hasSession && !paused && !filterStalled && desktopGateState == .installed &&
+            observation?.filter == .healthy && observation?.routeIPv4 == true
+    }
+
+    func refreshLoginStatus() {
+        loginStatus = SMAppService.mainApp.status
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        loginError = nil
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            loginError = "Не удалось изменить запуск при входе. Проверь системные настройки."
+        }
+        refreshLoginStatus()
+    }
+
+    func setProtectionNotifications(_ enabled: Bool) {
+        guard !requestingNotifications else { return }
+        notificationError = nil
+        if !enabled {
+            notificationsEnabled = false
+            recoveryPending = false
+            defaults.set(false, forKey: "protectionNotifications")
+            UNUserNotificationCenter.current().removeDeliveredNotifications(
+                withIdentifiers: ["protection-lost", "protection-restored"]
+            )
+            return
+        }
+        requestingNotifications = true
+        Task {
+            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])) == true
+            notificationsEnabled = granted
+            defaults.set(granted, forKey: "protectionNotifications")
+            if !granted { notificationError = "Разреши уведомления TunnelGuard в системных настройках macOS." }
+            requestingNotifications = false
+        }
+    }
+
+    private func notifyProtection(title: String, body: String, id: String) {
+        guard notificationsEnabled else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        let center = UNUserNotificationCenter.current()
+        if id == "protection-lost" {
+            center.removeDeliveredNotifications(withIdentifiers: ["protection-restored"])
+        }
+        center.add(
+            UNNotificationRequest(identifier: id, content: content, trigger: nil), withCompletionHandler: nil
+        )
     }
 
     func diagnose(_ diagnostic: Diagnostic) {
@@ -160,6 +232,37 @@ final class DesktopModel: ObservableObject {
             diagnosticResult = result ?? "Проверка не пройдена. Проверь выбранный VPN, разрешённые IPv4 и службу PF."
             record(result == nil ? "Диагностика не пройдена" : "Диагностика завершена", warning: result == nil)
             diagnosticRunning = false
+        }
+    }
+
+    func exportDiagnostics() {
+        let bundle = Bundle.main
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let check: String
+        switch networkState {
+        case .unchecked: check = "unchecked"
+        case .checking: check = "checking"
+        case .connected: check = "verified"
+        case .blocked: check = "blocked"
+        }
+        let report = ProtectionReport(
+            appVersion: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
+            appBuild: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            macOSVersion: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)",
+            createdAt: Date(), lastNetworkCheckAt: lastChecked,
+            routeIPv4: observation?.routeIPv4, routeIPv6: observation?.routeIPv6,
+            filter: observation?.filter ?? .unknown, filterConfigured: filterConfigured,
+            filterStalled: filterStalled, desktopGate: desktopGateState, emergencyPaused: observation?.paused,
+            desktopActive: hasSession, codeActive: observation?.codeActive, networkCheck: check,
+            lastErrorCode: lastErrorCode
+        )
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "TunnelGuard-diagnostics.json"
+        panel.allowedContentTypes = [.json]
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            do { try report.encoded().write(to: url, options: .atomic) }
+            catch { self?.diagnosticResult = "Не удалось сохранить отчёт диагностики." }
         }
     }
 
@@ -209,6 +312,7 @@ final class DesktopModel: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        notificationsEnabled = defaults.bool(forKey: "protectionNotifications")
         let oldAddress = defaults.string(forKey: "expectedIPv4").flatMap(Self.publicIPv4)
         let stored = defaults.stringArray(forKey: "allowedIPv4") ?? oldAddress.map { [$0] } ?? []
         let allowed = stored.compactMap(Self.publicIPv4)
@@ -351,7 +455,9 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop() { stop(afterProtectionLoss: false) }
+
+    private func stop(afterProtectionLoss: Bool) {
         guard hasSession, operation == nil else { return }
         operation = .stopping
         error = nil
@@ -363,6 +469,13 @@ final class DesktopModel: ObservableObject {
                 activePID = nil
                 networkState = .unchecked
                 lastChecked = nil
+                if afterProtectionLoss && notificationsEnabled {
+                    recoveryPending = true
+                    nextRecoveryCheck = .distantPast
+                    notifyProtection(title: "Сеанс Claude Desktop остановлен",
+                                     body: "TunnelGuard потерял подтверждение VPN или системного фильтра.",
+                                     id: "protection-lost")
+                }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -371,15 +484,34 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func checkNetwork() {
+    func checkNetwork() { checkNetwork(recovering: false) }
+
+    private func checkNetwork(recovering: Bool) {
         guard canCheckNetwork else { return }
         let runtime = self.runtime
         let addresses = effectiveAddresses
+        let before = observation
         beginNetworkCheck(.checkingNetwork)
         Task {
             do {
-                let address = try await Task.detached { try runtime.check(expectedIPv4: addresses) }.value
+                let address = try await Task.detached {
+                    try runtime.check(expectedIPv4: addresses, requireGate: recovering)
+                }.value
+                if recovering {
+                    let confirmed = await Task.detached { runtime.observe() }.value
+                    guard recoveryReady, confirmed.paused == false, confirmed.filter == .healthy,
+                          confirmed.routeIPv4 == true, before?.vpnName == confirmed.vpnName,
+                          before?.interface == confirmed.interface, addresses == effectiveAddresses else {
+                        throw DesktopError.networkBlocked
+                    }
+                }
                 finishNetworkCheck(address: address)
+                if recovering && recoveryPending {
+                    recoveryPending = false
+                    notifyProtection(title: "Защита снова готова",
+                                     body: "Открой TunnelGuard и нажми «Запустить» для нового сеанса Claude.",
+                                     id: "protection-restored")
+                }
             } catch {
                 failNetworkCheck(error)
             }
@@ -395,12 +527,14 @@ final class DesktopModel: ObservableObject {
     }
 
     private func finishNetworkCheck(address: String) {
+        lastErrorCode = nil
         networkState = .connected(address)
         lastChecked = Date()
         record("Сетевой фильтр и IPv4 подтверждены")
     }
 
     private func failNetworkCheck(_ error: Error) {
+        lastErrorCode = (error as? DesktopError) ?? .commandFailed
         if case DesktopError.networkBlocked = error {
             networkState = .blocked
             lastChecked = Date()
@@ -449,7 +583,17 @@ final class DesktopModel: ObservableObject {
         applyVPN(nil)
     }
 
-    func applyVPN(_ profile: String?, detectedAutomatically: Bool = false) {
+    var canRepairProtection: Bool {
+        operation == nil && filterConfigured && !hasSession && !paused &&
+            observation?.codeActive == false && observation?.vpnName != nil && !effectiveAddresses.isEmpty
+    }
+
+    func repairProtection() {
+        guard canRepairProtection, let profile = observation?.vpnName else { return }
+        applyVPN(profile, repairing: true)
+    }
+
+    func applyVPN(_ profile: String?, detectedAutomatically: Bool = false, repairing: Bool = false) {
         guard operation == nil, !hasSession, observation?.codeActive != true else { return }
         operation = .settingUp
         networkState = .unchecked
@@ -463,15 +607,24 @@ final class DesktopModel: ObservableObject {
                     if detectedAutomatically, runtime.observe().suggestedVPN != profile {
                         throw DesktopError.networkBlocked
                     }
-                    try runtime.installFilter(vpnName: profile)
+                    try runtime.installFilter(vpnName: profile, repairing: repairing)
                 }.value
                 filterConfigured = runtime.filterConfigured
                 await observeNetwork()
+                if repairing {
+                    for _ in 0..<4 {
+                        if observation?.filter == .healthy { break }
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                        await observeNetwork()
+                    }
+                }
                 if vpnDraft == observation?.vpnName { vpnDraft = nil }
             } catch DesktopError.networkBlocked where detectedAutomatically {
                 self.error = "Маршрут VPN изменился. Дождись нового результата автопоиска."
             } catch {
-                self.error = "Настройка защиты не завершилась. Проверь подключение VPN в режиме TUN и закрой Claude перед повторной попыткой."
+                lastErrorCode = (error as? DesktopError) ?? .commandFailed
+                self.error = repairing ? "Восстановление не завершилось. Проверь подключение выбранного VPN и закрой Claude." :
+                    "Настройка защиты не завершилась. Проверь подключение VPN в режиме TUN и закрой Claude перед повторной попыткой."
             }
             operation = nil
             if error == nil { checkNetwork() }

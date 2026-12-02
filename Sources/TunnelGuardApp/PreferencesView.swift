@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 struct PreferencesView: View {
@@ -12,12 +13,40 @@ struct PreferencesView: View {
                 vpnTab.disabled(model.operation != nil)
                     .tabItem { Label("VPN", systemImage: "network") }
                 desktopGateTab.tabItem { Label("Claude Desktop", systemImage: "lock.shield") }
+                generalTab.tabItem { Label("Общие", systemImage: "gearshape") }
                 appearanceTab.tabItem { Label("Оформление", systemImage: "paintbrush") }
             }
             .frame(height: 380)
         }
         .padding(22)
         .frame(maxWidth: 620)
+    }
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle("Запускать TunnelGuard при входе", isOn: Binding(
+                get: { model.loginStatus == .enabled || model.loginStatus == .requiresApproval },
+                set: model.setLaunchAtLogin
+            ))
+            Text("При входе в macOS щит появится в строке меню. Claude запускается по твоей команде.")
+                .foregroundStyle(.secondary)
+            if model.loginStatus == .requiresApproval {
+                Button("Открыть настройки объектов входа", action: SMAppService.openSystemSettingsLoginItems)
+            }
+            if let error = model.loginError { Text(error).foregroundStyle(.orange) }
+            Divider()
+            Toggle("Уведомления о защите", isOn: Binding(
+                get: { model.notificationsEnabled }, set: model.setProtectionNotifications
+            ))
+            .disabled(model.requestingNotifications)
+            Text("TunnelGuard сообщит об остановке Claude Desktop при потере защиты и о её восстановлении.")
+                .foregroundStyle(.secondary)
+            if let error = model.notificationError { Text(error).foregroundStyle(.orange) }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .onAppear(perform: model.refreshLoginStatus)
     }
 
     private var vpnTab: some View {

@@ -4,6 +4,7 @@ set -eu
 account=$1
 definition=$2
 resources=$3
+mode=${4:-install}
 group=tunnelguard_claude
 label=app.tunnelguard.native-filter
 target="/Library/LaunchDaemons/$label.plist"
@@ -21,6 +22,7 @@ installed=no
 stopped=no
 stage=$(/usr/bin/mktemp -d "$target.XXXXXX")
 launcher_stage=
+launcher_replaced=no
 cleanup() {
     set +e
     if [ "$installed" = yes ]; then
@@ -31,9 +33,11 @@ cleanup() {
             /bin/unlink "$target"
         fi
     fi
-    if [ -n "$launcher_stage" ] && [ -d "$launcher_stage/previous" ]; then
+    if [ -n "$launcher_stage" ] && { [ "$launcher_replaced" = yes ] || [ -d "$launcher_stage/previous" ]; }; then
         /bin/rm -rf "$gate/NativeLauncher"
-        /bin/mv "$launcher_stage/previous" "$gate/NativeLauncher" || return
+        if [ -d "$launcher_stage/previous" ]; then
+            /bin/mv "$launcher_stage/previous" "$gate/NativeLauncher" || return
+        fi
     fi
     if [ "$stopped" = yes ]; then
         /bin/launchctl bootstrap system "$target"
@@ -49,9 +53,25 @@ cleanup() {
 trap 'cleanup' EXIT
 
 test ! -L "$target"
+case "$mode" in
+    install) ;;
+    repair)
+        test -f "$target"
+        if ! current_profile=$(/usr/bin/plutil -extract ProgramArguments.4 raw -o - "$target" 2>/dev/null); then
+            if /usr/bin/plutil -extract ProgramArguments.3 raw -o - "$target" >/dev/null 2>&1; then exit 1; fi
+            /usr/bin/plutil -extract ProgramArguments.2 raw -o - "$target" |
+                /usr/bin/grep -Fq 'desc:"VPN: V2Pro"'
+            current_profile=V2Pro
+        fi
+        ;;
+    *) exit 1 ;;
+esac
 printf '%s' "$definition" | /usr/bin/base64 -D > "$stage/new"
 /usr/bin/plutil -lint "$stage/new" >/dev/null
 profile=$(/usr/bin/plutil -extract ProgramArguments.4 raw -o - "$stage/new")
+if [ "$mode" = repair ]; then
+    test "$current_profile" = "$profile"
+fi
 case "$profile" in
     Throne|Happ) /bin/sh "$resources/Scripts/refresh-native-pf.sh" "$profile" --check-profile ;;
 esac
@@ -67,7 +87,7 @@ if ! /usr/bin/dsmemberutil checkmembership -U "$account" -G "$group" | /usr/bin/
     added=yes
 fi
 
-if ! /usr/bin/cmp -s "$stage/new" "$target"; then
+if [ "$mode" = repair ] || ! /usr/bin/cmp -s "$stage/new" "$target"; then
     if /bin/ps -axo comm= | /usr/bin/grep -Fxq \
         -e /Applications/Claude.app/Contents/MacOS/Claude -e "$gate/Claude.app/Contents/MacOS/Claude"; then
         echo "Quit Claude before switching the VPN." >&2
@@ -78,7 +98,9 @@ if ! /usr/bin/cmp -s "$stage/new" "$target"; then
         test ! -L "$gate"
         test "$(/usr/bin/stat -f '%u:%Lp' "$gate")" = 0:755
         test ! -L "$gate/NativeLauncher"
-        test -d "$gate/NativeLauncher"
+        if [ -e "$gate/NativeLauncher" ] || [ "$mode" != repair ]; then
+            test -d "$gate/NativeLauncher"
+        fi
         launcher_stage=$(/usr/bin/mktemp -d "$gate/.native.XXXXXX")
         /usr/bin/ditto --noacl "$resources/NativeLauncher" "$launcher_stage/new"
         /usr/sbin/chown -hRP root:wheel "$launcher_stage/new"
@@ -100,7 +122,10 @@ if ! /usr/bin/cmp -s "$stage/new" "$target"; then
     /sbin/pfctl -n -a "$anchor" -f "$stage/block" >/dev/null 2>&1
     /sbin/pfctl -a "$anchor" -f "$stage/block" >/dev/null 2>&1
     if [ -n "$launcher_stage" ]; then
-        /bin/mv "$gate/NativeLauncher" "$launcher_stage/previous"
+        if [ -d "$gate/NativeLauncher" ]; then
+            /bin/mv "$gate/NativeLauncher" "$launcher_stage/previous"
+        fi
+        launcher_replaced=yes
         /bin/mv "$launcher_stage/new" "$gate/NativeLauncher"
     fi
     /bin/mv -f "$stage/new" "$target"

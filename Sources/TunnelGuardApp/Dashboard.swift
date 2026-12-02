@@ -362,6 +362,18 @@ struct Dashboard: View {
                     if model.diagnosticRunning { ProgressView().controlSize(.small) }
                 }
                 .disabled(model.paused || model.diagnosticRunning || model.addresses.isEmpty)
+                HStack {
+                    Button("Сохранить отчёт…", action: model.exportDiagnostics)
+                    Button("Восстановить защиту…") { model.confirmRepair = true }
+                        .disabled(!model.canRepairProtection)
+                        .confirmationDialog("Восстановить системный фильтр?", isPresented: $model.confirmRepair) {
+                            Button("Восстановить", action: model.repairProtection)
+                        } message: {
+                            Text("TunnelGuard переустановит помощник для текущего VPN. macOS запросит права администратора.")
+                        }
+                }
+                Text("Отчёт содержит статусы и коды ошибок. Для восстановления закрой Claude Desktop и Claude Code.")
+                    .foregroundStyle(.secondary)
                 if let result = model.diagnosticResult { Text(result).textSelection(.enabled) }
                 Text("Тест проверяет прямой TCP на контрольных локальных портах. Системный DNS, запросы сторонних служб и фактический обрыв VPN здесь не измеряются.")
                     .foregroundStyle(.secondary)

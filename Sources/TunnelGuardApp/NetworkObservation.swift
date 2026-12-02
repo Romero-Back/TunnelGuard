@@ -1,7 +1,7 @@
 import Foundation
 
 struct NetworkObservation: Decodable, Equatable, Sendable {
-    enum Filter: String, Decodable, Sendable { case healthy, failed, missing, unknown }
+    enum Filter: String, Codable, Sendable { case healthy, failed, missing, unknown }
 
     let interface: String?
     let vpnName: String?

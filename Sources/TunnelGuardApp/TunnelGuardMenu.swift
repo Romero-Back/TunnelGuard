@@ -1,9 +1,10 @@
 import AppKit
 import Combine
 import Sparkle
+import UserNotifications
 
 @MainActor
-final class TunnelGuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class TunnelGuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let model = DesktopModel()
     var revealWindow: (() -> Void)?
 
@@ -21,11 +22,28 @@ final class TunnelGuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
         observation = model.$observation.combineLatest(model.$filterStalled, model.$desktopGateState)
             .sink { [weak self] state, stalled, gate in self?.updateIcon(state, stalled: stalled, gate: gate) }
         model.beginMonitoring()
         if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {
             updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshLoginStatus()
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            await showWindow()
         }
     }
 

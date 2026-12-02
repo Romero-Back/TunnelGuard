@@ -13,7 +13,7 @@ struct DesktopSnapshot: Sendable {
     let exitStatus: Int?
 }
 
-enum DesktopGateState: Sendable {
+enum DesktopGateState: String, Encodable, Sendable {
     case off, invalid, installed
 }
 
@@ -195,16 +195,24 @@ struct DesktopRuntime: Sendable {
         return try command(program[0], Array(program.dropFirst()) + ["cli"] + arguments, capture: true)
     }
 
-    func installFilter(vpnName: String?) throws {
+    func installFilter(vpnName: String?, repairing: Bool = false) throws {
         guard let vpnName = vpnName ?? observe().vpnName else { throw DesktopError.networkBlocked }
+        if repairing {
+            let current = observe()
+            guard filterConfigured, current.vpnName == vpnName, current.codeActive == false else {
+                throw DesktopError.networkBlocked
+            }
+        }
         let scripts = resources.appendingPathComponent("Scripts")
         let installer = try String(contentsOf: scripts.appendingPathComponent("install-native-filter.sh"), encoding: .utf8)
         let refresh = try String(contentsOf: scripts.appendingPathComponent("refresh-native-pf.sh"), encoding: .utf8)
         let job: [String: Any] = ["Label": "app.tunnelguard.native-filter", "RunAtLoad": true, "StartInterval": 10,
                                   "ProgramArguments": ["/bin/sh", "-c", refresh, "sh", vpnName]]
         let definition = try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
-        try authorize(installer, [NSUserName(), definition.base64EncodedString(), resources.path],
-                      prompt: "TunnelGuard настроит системный фильтр только для Claude.")
+        let mode = repairing ? "repair" : "install"
+        try authorize(installer, [NSUserName(), definition.base64EncodedString(), resources.path, mode],
+                      prompt: repairing ? "TunnelGuard восстановит системный фильтр для выбранного VPN." :
+                        "TunnelGuard настроит системный фильтр только для Claude.")
     }
 
     private func authorize(_ script: String, _ arguments: [String], prompt: String) throws {
@@ -236,7 +244,7 @@ struct DesktopRuntime: Sendable {
     }
 }
 
-enum DesktopError: LocalizedError {
+enum DesktopError: String, LocalizedError, Encodable {
     case alreadyRunning, missingResources, networkBlocked, gateUnverified, startFailed, openFailed, stopFailed, commandFailed
 
     var errorDescription: String? {
