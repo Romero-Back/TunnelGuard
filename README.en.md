@@ -49,7 +49,7 @@ Protection covers managed processes. macOS system services, separately launched 
 - **Check Network** verifies the filter and public IPv4. **TCP Leak Test** checks direct IPv4 and IPv6 TCP connections to local test ports from the Desktop group.
 - **Emergency Stop** blocks new launches, revokes Code proxy access, and requests that the managed Desktop session stop. Use the menu or ⌥⇧⌘P while TunnelGuard is running.
 
-### New in the source build
+### New in 0.5.11
 
 - **Settings → General («Настройки → Общие»).** Enable Launch at Login so the shield appears in the menu bar when you sign in. You can also enable notifications about a Desktop session stopping and protection becoming available again.
 - **Diagnostics → Save Report («Диагностика → Сохранить отчёт…»).** Saves a local JSON file with version numbers, protection status, and the last check error code. It omits IP addresses, interface names, paths, and request contents.
